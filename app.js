@@ -560,14 +560,7 @@ class KhiamWarehouseApp {
     }
 
     // STEP A: Check Bosta Waybill Barcode / Tracking Number / Order ID
-    let matchedOrder = null;
-    if (this.ordersMap.has(normalizedTracking)) {
-      matchedOrder = this.ordersMap.get(normalizedTracking);
-    } else if (this.ordersMap.has(lower)) {
-      matchedOrder = this.ordersMap.get(lower);
-    } else if (this.ordersMap.has(cleanCode)) {
-      matchedOrder = this.ordersMap.get(cleanCode);
-    }
+    const matchedOrder = this.findOrderByScan(cleanCode, normalizedTracking);
 
     if (matchedOrder) {
       this.dom.lastScanTypeBadge.className = 'font-bold px-2 py-0.5 rounded text-[11px] bg-cyan-900/80 text-cyan-300 border border-cyan-700';
@@ -576,8 +569,13 @@ class KhiamWarehouseApp {
       this.dom.lastScanMessage.textContent = `تم فتح الأوردر: ${matchedOrder.orderId} (${matchedOrder.customerName})`;
 
       this.loadActiveOrder(matchedOrder);
+      if (this.approxMatchWarning) {
+        this.showToast(this.approxMatchWarning, 'warning');
+        this.approxMatchWarning = null;
+      }
       return;
     }
+    this.approxMatchWarning = null;
 
     // STEP A2: Fallback to live Bosta API Query if not found in local CSV
     if (!this.activeOrder && this.getBostaApiKey() && (cleanCode.match(/^(\d{7,14})$/) || cleanCode.match(/^[A-Za-z]-\d{2}-\d+$/))) {
@@ -592,6 +590,14 @@ class KhiamWarehouseApp {
         this.handleLostItemQuery(cleanCode);
         return;
       }
+    }
+
+    // STEP B1: Looks like a waybill (long number / Bosta format) that is not in the sheet
+    const looksLikeWaybill = /^[A-Za-z]-\d{2}-\d+$/.test(cleanCode) || /\d{10,}/.test(cleanCode)
+      || (!this.activeOrder && /^\d{7,}$/.test(cleanCode));
+    if (looksLikeWaybill && window.catalogManager.translateBarcode(cleanCode).type === 'unknown') {
+      this.reportUnknownWaybill(cleanCode);
+      return;
     }
 
     // STEP B2: Ensure an active order is loaded on screen
@@ -748,6 +754,79 @@ class KhiamWarehouseApp {
     hint.textContent = window.arabicVoice.isEdge()
       ? 'لا تظهر الأصوات الطبيعية؟ تأكد من اتصال الإنترنت ثم أعد فتح الصفحة — أصوات Microsoft Salma و Shakir (مصري) تعمل أونلاين.'
       : 'للحصول على نطق عربي طبيعي ودقيق مجاناً: افتح النظام من متصفح Microsoft Edge (المثبت مع ويندوز) — سيظهر صوت Salma أو Shakir المصري ⭐ تلقائياً. متصفح Chrome على ويندوز لا يحتوي إلا على الأصوات الآلية القديمة.';
+  }
+
+  /**
+   * Find the order for a scanned waybill. Exact keys first, then tolerant matching for
+   * labels whose barcode carries extra characters / leading zeros, and for sheets whose
+   * tracking numbers Excel shortened (9.05E+09).
+   */
+  findOrderByScan(cleanCode, normalizedTracking) {
+    const lower = cleanCode.toLowerCase();
+    for (const key of [normalizedTracking, lower, cleanCode]) {
+      if (key && this.ordersMap.has(key)) return this.ordersMap.get(key);
+    }
+
+    // Digit runs inside the scan (e.g. "TRK9049568550", "4-25-9049568550 ", "009049568550")
+    const runs = (cleanCode.match(/\d{7,}/g) || []);
+    for (const run of runs) {
+      for (const key of [run, run.replace(/^0+/, '')]) {
+        if (key && this.ordersMap.has(key)) return this.ordersMap.get(key);
+      }
+    }
+
+    // A known product barcode must never be mistaken for a waybill
+    const translation = window.catalogManager.translateBarcode(cleanCode);
+    if (translation.type !== 'unknown') return null;
+
+    for (const run of runs) {
+      // Waybill barcode contains the sheet's tracking number (or the reverse), unique match only
+      const suffixHits = this.orders.filter(o => {
+        const t = (o.trackingNumber || '').replace(/\D/g, '');
+        if (t.length < 8 || o.trackingDamaged || t === run) return false;
+        return run.endsWith(t) || t.endsWith(run);
+      });
+      if (suffixHits.length === 1) return suffixHits[0];
+
+      // Excel-damaged sheet: the scanned number rounds to the shortened value
+      const approxHits = this.orders.filter(o => {
+        if (!o.trackingDamaged) return false;
+        const shown = Number(o.rawTracking);
+        const digits = o.trackingNumber.length;
+        const sig = o.rawTracking.toLowerCase().split('e')[0].replace(/[^0-9]/g, '').length;
+        if (run.length !== digits || !sig) return false;
+        return Number(Number(run).toPrecision(sig)) === shown;
+      });
+      if (approxHits.length === 1) {
+        this.approxMatchWarning = `⚠️ تم فتح الأوردر بالتقريب لأن رقم البوليصة في الشيت تالف (${approxHits[0].rawTracking}) — تأكد من اسم العميل: ${approxHits[0].customerName}`;
+        return approxHits[0];
+      }
+    }
+    return null;
+  }
+
+  /** Clear error for a waybill that is not in the loaded sheet(s) */
+  reportUnknownWaybill(cleanCode) {
+    const damaged = this.orders.filter(o => o.trackingDamaged).length;
+    this.dom.lastScanTypeBadge.className = 'font-bold px-2 py-0.5 rounded text-[11px] bg-rose-900/80 text-rose-300 border border-rose-700';
+    this.dom.lastScanTypeBadge.textContent = 'بوليصة غير موجودة';
+    this.dom.lastScanTypeBadge.classList.remove('hidden');
+    this.triggerScreenFlash('red');
+    window.soundEngine.playBuzzer();
+
+    if (this.orders.length === 0) {
+      this.dom.lastScanMessage.textContent = 'لم يتم رفع شيت الأوردرات بعد!';
+      window.speakArabic('ارفع شيت الأوردرات أولاً');
+      this.showToast('⛔ لم يتم رفع شيت الأوردرات بعد — ارفع ملف CSV أولاً', 'error');
+    } else if (damaged > 0) {
+      this.dom.lastScanMessage.textContent = `البوليصة [${cleanCode}] غير موجودة — ${damaged} رقم بوليصة في الشيت تالف بسبب Excel`;
+      window.speakArabic('أرقام البوالص في الشيت تالفة، نزل الشيت من جديد');
+      this.showToast(`⛔ أرقام البوالص في الشيت تالفة بسبب Excel (مثل ${this.orders.find(o => o.trackingDamaged).rawTracking}) — نزّل الشيت من أوبريكس وارفعه بدون فتحه`, 'error');
+    } else {
+      this.dom.lastScanMessage.textContent = `البوليصة [${cleanCode}] غير موجودة في الشيت المرفوع (${this.orders.length} أوردر)`;
+      window.speakArabic('هذه البوليصة غير موجودة في الشيت');
+      this.showToast(`⛔ البوليصة [${cleanCode}] غير موجودة في الشيت المرفوع — تأكد أنها من دفعة اليوم`, 'error');
+    }
   }
 
   formatArabicCount(num) {
@@ -1217,6 +1296,7 @@ class KhiamWarehouseApp {
     this.ordersMap.clear();
     const seenOrderKeys = new Set();
     let duplicateOrders = 0;
+    let damagedTrackingCount = 0;
 
     rowSets.forEach(rows => {
     // Multi-row orders never span two files
@@ -1229,10 +1309,17 @@ class KhiamWarehouseApp {
 
       // Clean scientific notation or float in tracking number (e.g. 9.049569e+09 -> 9049568550)
       let trackingNumber = '';
+      let trackingDamaged = false;
       if (rawTracking) {
         if (/^[0-9.eE+-]+$/.test(rawTracking) && (rawTracking.includes('e') || rawTracking.includes('E') || rawTracking.includes('.'))) {
           const num = Number(rawTracking);
           trackingNumber = !isNaN(num) ? BigInt(Math.round(num)).toString() : rawTracking;
+          // Excel shortens long numbers (9049568550 -> 9.05E+09): the real digits are lost
+          const mantissa = rawTracking.toLowerCase().split('e')[0].replace(/[^0-9]/g, '');
+          if (/e/i.test(rawTracking) && mantissa.length < trackingNumber.length) {
+            trackingDamaged = true;
+            damagedTrackingCount++;
+          }
         } else {
           trackingNumber = rawTracking.replace(/\.0+$/, '').trim();
         }
@@ -1270,6 +1357,8 @@ class KhiamWarehouseApp {
           isExchange: isExchange,
           trackingNumber: trackingNumber || '---',
           normalizedTracking: normalizedTracking,
+          trackingDamaged: trackingDamaged,
+          rawTracking: rawTracking,
           customerName: (row['Customer Name'] || 'عميل غير مسجل').trim(),
           primaryPhone: (row['Primary Phone Number'] || row['Phone'] || '---').trim(),
           secondaryPhone: (row['Secondary Phone Number'] || '').trim(),
@@ -1330,6 +1419,18 @@ class KhiamWarehouseApp {
     this.showToast(`✅ تم تحميل ${this.orders.length} أوردر${filesPart} بنجاح!${dupPart} جاري تحضير صور الكتالوج...`, 'success');
     window.soundEngine.playChirp();
     window.speakArabic(`تم تحميل ${this.orders.length} أوردر بنجاح، جاهز للفحص`);
+
+    if (damagedTrackingCount > 0) {
+      window.soundEngine.playBuzzer();
+      window.speakArabic('تحذير: أرقام البوالص في الشيت تالفة بسبب برنامج إكسيل');
+      this.showToast(`⛔ ${damagedTrackingCount} رقم بوليصة في الشيت تالف (مثل 9.05E+09) — مسح البوليصة لن يتعرف عليها`, 'error');
+      setTimeout(() => alert(
+        `⚠️ تنبيه مهم: ${damagedTrackingCount} من أرقام البوالص (Tracking Number) في الشيت تالفة.\n\n` +
+        `السبب: الملف تم فتحه وحفظه ببرنامج Excel، فحوّل الأرقام الطويلة إلى شكل مختصر مثل 9.05E+09 وضاعت الأرقام الحقيقية.\n\n` +
+        `الحل: نزّل الشيت من أوبريكس مرة أخرى وارفعه مباشرة دون فتحه بالإكسيل.\n` +
+        `(لو لازم تفتحه: حدد عمود Tracking Number واجعل تنسيقه "نص" Text قبل الحفظ)`
+      ), 300);
+    }
 
     // Background image preloader for 0ms display
     const preloaded = await window.catalogManager.preloadImagesForOrders(this.orders);
