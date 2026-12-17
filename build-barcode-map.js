@@ -1,6 +1,10 @@
 /**
  * Rebuilds builtin_barcode_map.js from a label PDF + products-cache.json (Shopify).
- * Usage: node tools/build-barcode-map.js "<labels.pdf>"
+ * Usage: node build-barcode-map.js "<labels.pdf>"
+ *
+ * - MERGES into the existing builtin_barcode_map.js: SKUs that are not in the new PDF are kept,
+ *   SKUs in the PDF are added/updated. An old barcode of an updated SKU keeps pointing to it
+ *   (old printed labels still scan correctly).
  *
  * - Every label: first text = SKU (or 00000000 when the variant has no SKU), last = 9-digit barcode.
  * - Names/images come from Shopify by SKU; SKU-less labels are matched to SKU-less Shopify variants by name.
@@ -10,7 +14,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const root = path.join(__dirname, '..');
+const root = __dirname;
 const pdfjs = require(path.join(root, 'node_modules/pdfjs-dist/legacy/build/pdf.js'));
 
 // Same logic as CatalogManager.reconstructLabelLines in catalog.js
@@ -133,8 +137,19 @@ const normName = s => (s || '').normalize('NFKC').replace(/[أإآ]/g, 'ا').rep
   const oldMapPath = path.join(root, 'builtin_barcode_map.js');
 
   const pdf = await pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(pdfPath)) }).promise;
-  const barcodeToSku = {};
-  const skuToData = {};
+  // Start from the current dictionary so products missing from this PDF are not lost
+  let barcodeToSku = {};
+  let skuToData = {};
+  let prevVersion = 4.0;
+  if (fs.existsSync(oldMapPath)) {
+    const sandbox = { window: {} };
+    new Function('window', fs.readFileSync(oldMapPath, 'utf8'))(sandbox.window);
+    const old = sandbox.window.KHIAM_BUILTIN_BARCODE_DICT || {};
+    barcodeToSku = { ...(old.barcodeToSku || {}) };
+    skuToData = { ...(old.skuToData || {}) };
+    prevVersion = parseFloat(old.version) || prevVersion;
+  }
+  const stats = { added: 0, updated: 0, same: 0 };
   const unmatched = [];
   const badBars = [];
 
@@ -172,14 +187,16 @@ const normName = s => (s || '').normalize('NFKC').replace(/[أإآ]/g, 'ا').rep
     const title = shop ? shop.title : '';
     const variantTitle = shop ? shop.variantTitle : '';
 
+    const prev = skuToData[key];
+    if (!prev) stats.added++; else if (prev.barcode !== barcode) stats.updated++; else stats.same++;
     skuToData[key] = {
       sku,
       barcode,
-      title,
-      variantTitle,
-      name: shop ? `${title} - ${variantTitle}` : pdfName,
-      imageUrl: shop ? shop.imageUrl : '',
-      price: shop ? shop.price : '',
+      title: title || (prev && prev.title) || '',
+      variantTitle: variantTitle || (prev && prev.variantTitle) || '',
+      name: shop ? `${title} - ${variantTitle}` : ((prev && prev.title) ? prev.name : pdfName),
+      imageUrl: shop ? shop.imageUrl : ((prev && prev.imageUrl) || ''),
+      price: shop ? shop.price : ((prev && prev.price) || ''),
       page: p,
       isZeroBarcode: !barsOk,
       legacyBarcode: !barsOk ? (scanned || '00000000') : ''
@@ -189,7 +206,7 @@ const normName = s => (s || '').normalize('NFKC').replace(/[أإآ]/g, 'ا').rep
 
   const zeroBarcodeItems = Object.values(skuToData).filter(d => d.isZeroBarcode);
   const dict = {
-    version: '4.0',
+    version: (Math.floor(prevVersion * 10 + 1) / 10).toFixed(1),
     generatedAt: new Date().toISOString(),
     barcodeCount: Object.keys(barcodeToSku).length,
     skuCount: Object.keys(skuToData).length,
@@ -209,5 +226,5 @@ const normName = s => (s || '').normalize('NFKC').replace(/[أإآ]/g, 'ا').rep
  */
 `;
   fs.writeFileSync(oldMapPath, `${header}\nwindow.KHIAM_BUILTIN_BARCODE_DICT = ${JSON.stringify(dict, null, 2)};\n`);
-  console.log({ barcodes: dict.barcodeCount, skus: dict.skuCount, zero: dict.zeroCount, unmatched, badBars });
+  console.log({ version: dict.version, ...stats, barcodes: dict.barcodeCount, skus: dict.skuCount, zero: dict.zeroCount, unmatched, badBars });
 })();

@@ -83,7 +83,7 @@ class KhiamWarehouseApp {
       'lookupBadges', 'lookupOrdersList',
       // Zero Barcode Banner Elements
       'zeroBarcodeAlert', 'zeroBarcodeDesc', 'confirmZeroBarcodeBtn', 'dismissZeroBarcodeBtn',
-      'newBarcodePdfInput',
+      'newBarcodePdfInput', 'headerLabelsPdfInput', 'headerLabelsPdfBtnText', 'lastPdfImportInfo',
       // Scanned orders counter, missing-items voice & voice settings
       'scannedOrdersCount', 'resetScannedOrdersBtn', 'speakMissingBtn',
       'voiceSelect', 'testVoiceBtn', 'voiceRateInput', 'voiceRateValue', 'voiceHint', 'voiceQualityBadge',
@@ -248,24 +248,15 @@ class KhiamWarehouseApp {
       });
     }
 
-    // Future Barcode PDF Upload (PDF.js)
-    if (this.dom.newBarcodePdfInput) {
-      this.dom.newBarcodePdfInput.addEventListener('change', async (e) => {
+    // Labels PDF upload (header button + catalog modal): updates products permanently
+    [this.dom.headerLabelsPdfInput, this.dom.newBarcodePdfInput].forEach(input => {
+      if (!input) return;
+      input.addEventListener('change', (e) => {
         const file = e.target.files[0];
-        if (!file) return;
-        try {
-          this.showToast('جاري استخراج الباركودات والأكواد من ملف PDF...', 'info');
-          const res = await window.catalogManager.importBarcodePdf(file);
-          this.showToast(`✅ تمت إضافة ${res.addedBarcodes} باركود رقمي و ${res.addedSkus} كود SKU للقاموس الدائم بنجاح!`, 'success');
-          window.soundEngine.playDing();
-          this.updateCatalogCounters();
-        } catch (err) {
-          console.error(err);
-          this.showToast('فشل قراءة ملف PDF: ' + err.message, 'error');
-          window.soundEngine.playBuzzer();
-        }
+        e.target.value = ''; // allow re-selecting the same file
+        if (file) this.importLabelsPdf(file);
       });
-    }
+    });
 
     // Zero Barcode Confirmation
     if (this.dom.confirmZeroBarcodeBtn) {
@@ -2096,11 +2087,50 @@ class KhiamWarehouseApp {
     }, 500);
   }
 
+  async importLabelsPdf(file) {
+    if (this.isImportingLabels) return;
+    this.isImportingLabels = true;
+    const btnText = this.dom.headerLabelsPdfBtnText;
+    const originalText = btnText ? btnText.textContent : '';
+    try {
+      this.showToast('جاري قراءة ملف الملصقات وتحديث المنتجات...', 'info');
+      const res = await window.catalogManager.importBarcodePdf(file, ({ percent }) => {
+        if (btnText) btnText.textContent = `جاري القراءة ${percent}%`;
+      });
+      let msg = `✅ تم تحديث المنتجات من ${res.labels} ملصق: ${res.added} منتج جديد، ${res.updated} تغيّر باركوده، ${res.unchanged} بدون تغيير.`;
+      if (res.skipped) msg += ` (تم تجاهل ${res.skipped} صفحة ليست ملصق منتج)`;
+      this.showToast(msg, 'success');
+      if (window.soundEngine) window.soundEngine.playDing();
+      this.updateCatalogCounters();
+      if (this.activeOrder) this.renderProductCards();
+    } catch (err) {
+      console.error(err);
+      this.showToast('فشل قراءة ملف PDF: ' + err.message, 'error');
+      if (window.soundEngine) window.soundEngine.playBuzzer();
+    } finally {
+      if (btnText) btnText.textContent = originalText;
+      this.isImportingLabels = false;
+    }
+  }
+
+  async updateLastPdfImportInfo() {
+    const el = this.dom.lastPdfImportInfo;
+    if (!el) return;
+    const info = await window.catalogManager.getLastPdfImport();
+    if (!info) { el.classList.add('hidden'); return; }
+    const when = new Date(info.date).toLocaleString('ar-EG');
+    el.textContent = `آخر تحديث: ${when} — ${info.fileName} (${info.labels} ملصق، ${info.added} جديد، ${info.updated} متغير)`;
+    el.classList.remove('hidden');
+  }
+
   updateCatalogCounters() {
+    this.updateLastPdfImportInfo();
     const stats = window.catalogManager.stats || {};
     const totalVariants = stats.skuCount || window.catalogManager.skuMap.size || 563;
     const totalProducts = stats.totalProducts || window.catalogManager.productsList.length || 60;
 
+    const dictSkuCount = document.getElementById('dictSkuCount');
+    if (dictSkuCount) dictSkuCount.textContent = totalVariants;
     if (this.dom.headerCatalogCount) {
       this.dom.headerCatalogCount.textContent = `${totalVariants} SKU`;
     }

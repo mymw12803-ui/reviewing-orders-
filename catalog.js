@@ -11,6 +11,8 @@
  * 2. PDF.js Barcode Extractor:
  *    - Ability to upload any future barcode PDF file.
  *    - Upserts new barcodes/SKUs without deleting existing ones.
+ *    - Every uploaded label is also kept in the `labelImports` table and re-applied after any
+ *      re-seed from builtin_barcode_map.js, so an upload never has to be repeated.
  * 3. Shopify Catalog & Image Cache:
  *    - Synchronizes with https://khiam.store/products.json
  *    - Multi-level matching: Exact SKU -> Prefix Model/Color -> Arabic Title.
@@ -54,6 +56,10 @@ class CatalogManager {
           products: '&sku, originalSku, barcode, title, variantTitle, modelPrefix, imageUrl, isZero',
           rawProducts: '&id, title, handle, mainImage',
           meta: '&key, value'
+        });
+        // v2: labels from uploaded PDFs, kept permanently and re-applied over the built-in dictionary
+        this.db.version(2).stores({
+          labelImports: '&sku, barcode, importedAt'
         });
 
         await this.ensurePermanentSeeding();
@@ -138,6 +144,7 @@ class CatalogManager {
         });
 
         console.log('[Catalog] IndexedDB seeding complete! Data is permanently stored.');
+        await this.reapplyLabelImports(dict.generatedAt);
       }
     } catch (err) {
       console.warn('[Catalog] Error during Dexie seeding:', err);
@@ -316,7 +323,23 @@ class CatalogManager {
   // 3. PDF.js New Barcodes Importer (Future Expansion)
   // ----------------------------------------------------
   /**
-   * Extracts barcodes & SKUs from an uploaded PDF file and upserts them permanently.
+   * Reads one label page into { sku, barcode, rawName } or null when the page is not a product label.
+   * Label layout: first line = SKU (00000000 when the variant has no SKU), last line = 8-9 digit barcode.
+   */
+  parseLabelLines(lines) {
+    if (!lines || lines.length < 2) return null;
+    const barcodeMatch = lines[lines.length - 1].replace(/\s+/g, '').match(/^\d{8,9}$/);
+    if (!barcodeMatch) return null;
+    const barcode = barcodeMatch[0];
+    const labelSku = lines[0].replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9_\-]{2,40}$/.test(labelSku)) return null;
+    const sku = /^0+$/.test(labelSku) ? `NOSKU-${barcode}` : labelSku;
+    return { sku, barcode, rawName: lines.slice(1, -1).join(' ') };
+  }
+
+  /**
+   * Extracts barcodes & SKUs from an uploaded label PDF and upserts them permanently.
+   * Returns { added, updated, unchanged, labels, totalPages, skipped, withoutImage }.
    */
   async importBarcodePdf(file, onProgress = null) {
     if (!window.pdfjsLib) {
@@ -326,99 +349,171 @@ class CatalogManager {
     const buffer = await file.arrayBuffer();
     const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
     const totalPages = pdf.numPages;
+    const importedAt = new Date().toISOString();
 
-    const newBarcodes = [];
-    const newProducts = [];
-    let addedBarcodes = 0;
-    let addedSkus = 0;
+    const labels = new Map(); // lower sku -> label (last one in the file wins)
+    let skipped = 0;
 
     for (let p = 1; p <= totalPages; p++) {
-      if (onProgress) {
+      if (onProgress && (p === 1 || p === totalPages || p % 10 === 0)) {
         onProgress({ page: p, totalPages, percent: Math.round((p / totalPages) * 100) });
       }
-
       const page = await pdf.getPage(p);
       const content = await page.getTextContent();
-      const lines = this.reconstructLabelLines(content.items);
-
-      if (lines.length < 2) continue;
-
-      let barcode = '';
-      for (let j = lines.length - 1; j >= 0; j--) {
-        const m = lines[j].match(/\b\d{8,9}\b/);
-        if (m) {
-          barcode = m[0];
-          break;
-        }
-      }
-
-      // Labels of variants without a SKU print 00000000 in the SKU slot: key them by barcode
-      const labelSku = lines[0].replace(/\s+/g, '');
-      const sku = /^0+$/.test(labelSku) ? `NOSKU-${barcode}` : labelSku;
-
-      const rawName = lines.slice(1, lines.length - 1).join(' ');
-      const isZero = /^0+$/.test(barcode);
-
-      // Check if already in Shopify catalog for clean Arabic title & image
-      const shopifyItem = this.skuMap.get(sku.toLowerCase());
-      const title = shopifyItem ? shopifyItem.title : '';
-      const variantTitle = shopifyItem ? shopifyItem.variantTitle : '';
-      const name = shopifyItem ? (shopifyItem.name || `${title} - ${variantTitle}`) : rawName;
-      const imageUrl = shopifyItem ? shopifyItem.imageUrl : '';
-      const price = shopifyItem ? shopifyItem.price : '';
-
-      const productEntry = {
-        sku: sku.toLowerCase(),
-        originalSku: sku,
-        barcode: barcode,
-        title: title,
-        variantTitle: variantTitle,
-        name: name,
-        modelPrefix: this.extractModelPrefix(sku.toLowerCase()),
-        imageUrl: imageUrl,
-        price: price,
-        // Keep the legacy flag: old printed labels of this SKU may still scan as zeros
-        isZero: isZero || !!(shopifyItem && (shopifyItem.isZero || shopifyItem.isZeroBarcode)),
-        updatedAt: new Date().toISOString()
-      };
-
-      newProducts.push(productEntry);
-      addedSkus++;
-
-      if (!isZero && barcode) {
-        newBarcodes.push({
-          barcode: barcode,
-          sku: sku,
-          title: title,
-          variantTitle: variantTitle,
-          name: name,
-          imageUrl: imageUrl,
-          price: price,
-          isZero: false,
-          updatedAt: new Date().toISOString()
-        });
-        addedBarcodes++;
-      }
+      const label = this.parseLabelLines(this.reconstructLabelLines(content.items));
+      if (!label) { skipped++; continue; }
+      labels.set(label.sku.toLowerCase(), {
+        sku: label.sku.toLowerCase(),
+        originalSku: label.sku,
+        barcode: label.barcode,
+        rawName: label.rawName,
+        page: p,
+        fileName: file.name || '',
+        importedAt
+      });
     }
 
-    // Upsert into Dexie IndexedDB
-    if (this.db) {
-      await this.db.transaction('rw', this.db.barcodes, this.db.products, this.db.meta, async () => {
-        if (newBarcodes.length > 0) await this.db.barcodes.bulkPut(newBarcodes);
-        if (newProducts.length > 0) await this.db.products.bulkPut(newProducts);
-        await this.db.meta.put({ key: 'lastPdfImport', value: new Date().toISOString() });
-      });
+    if (labels.size === 0) {
+      throw new Error('الملف لا يحتوي على ملصقات باركود منتجات (كود SKU في الأعلى وباركود 9 أرقام في الأسفل)');
+    }
 
+    // Compare with what the system knows now (before applying)
+    let added = 0, updated = 0, unchanged = 0;
+    for (const entry of labels.values()) {
+      const current = this.findCurrentItem(entry);
+      if (!current) added++;
+      else if ((current.barcode || '') !== entry.barcode) updated++;
+      else unchanged++;
+    }
+
+    const entries = Array.from(labels.values());
+    if (this.db) {
+      await this.db.transaction('rw', this.db.labelImports, this.db.meta, async () => {
+        await this.db.labelImports.bulkPut(entries);
+        await this.db.meta.put({
+          key: 'lastPdfImport',
+          value: { date: importedAt, fileName: file.name || '', labels: entries.length, added, updated }
+        });
+      });
+    }
+    await this.applyLabelEntries(entries);
+
+    const withoutImage = entries.filter(e => {
+      const item = this.skuMap.get(e.sku);
+      return !item || !item.imageUrl;
+    }).length;
+
+    // New products have no picture yet: pull names/images from Shopify in the background
+    if (withoutImage > 0) setTimeout(() => this.triggerBackgroundAutoSync(), 500);
+
+    return { added, updated, unchanged, labels: entries.length, totalPages, skipped, withoutImage };
+  }
+
+  /** Current catalog row for a label: by SKU, or for SKU-less variants by barcode / name. */
+  findCurrentItem(entry) {
+    const bySku = this.skuMap.get(entry.sku);
+    if (bySku) return bySku;
+    if (entry.sku.startsWith('nosku-')) {
+      const byBarcode = this.barcodeMap.get(entry.barcode);
+      if (byBarcode) return this.skuMap.get((byBarcode.sku || '').toLowerCase()) || byBarcode;
+      const byName = this.findSkuByName(entry.rawName);
+      if (byName) return this.skuMap.get(byName);
+    }
+    return null;
+  }
+
+  /**
+   * Writes label entries into the barcodes/products tables, keeping the Shopify name, image and price
+   * already known for the SKU. Old barcodes of the SKU stay mapped to it (old printed labels still scan).
+   */
+  async applyLabelEntries(entries) {
+    if (!entries || entries.length === 0) return;
+    const now = new Date().toISOString();
+    const productRows = [];
+    const barcodeRows = [];
+
+    for (const e of entries) {
+      const existing = this.findCurrentItem(e) || {};
+      // SKU-less variant already known under another NOSKU key: keep its key
+      const key = (e.sku.startsWith('nosku-') && existing.sku) ? existing.sku.toLowerCase() : e.sku;
+      const title = existing.title || '';
+      const variantTitle = existing.variantTitle || '';
+      // Shopify-synced rows already hold "product - variant" in title
+      const name = existing.name
+        || (existing.productTitle ? title : (title && variantTitle ? `${title} - ${variantTitle}` : title))
+        || e.rawName;
+
+      const row = {
+        ...existing,
+        sku: key,
+        originalSku: existing.originalSku || e.originalSku,
+        barcode: e.barcode,
+        title,
+        variantTitle,
+        name,
+        modelPrefix: existing.modelPrefix || this.extractModelPrefix(key),
+        imageUrl: existing.imageUrl || '',
+        price: existing.price || '',
+        isZero: !!(existing.isZero || existing.isZeroBarcode),
+        updatedAt: now
+      };
+      productRows.push(row);
+      barcodeRows.push({
+        barcode: e.barcode,
+        sku: row.originalSku,
+        title: row.title,
+        variantTitle: row.variantTitle,
+        name: row.name,
+        imageUrl: row.imageUrl,
+        price: row.price,
+        isZero: false,
+        updatedAt: now
+      });
+    }
+
+    if (this.db) {
+      await this.db.transaction('rw', this.db.barcodes, this.db.products, async () => {
+        await this.db.barcodes.bulkPut(barcodeRows);
+        await this.db.products.bulkPut(productRows);
+      });
       await this.loadAllFromDexie();
     } else {
-      // In-memory merge
-      newBarcodes.forEach(b => this.barcodeMap.set(b.barcode, b));
-      newProducts.forEach(p => this.skuMap.set(p.sku, p));
+      barcodeRows.forEach(b => this.barcodeMap.set(b.barcode, b));
+      productRows.forEach(r => this.skuMap.set(r.sku, r));
       this.stats.barcodeCount = this.barcodeMap.size;
       this.stats.skuCount = this.skuMap.size;
     }
+  }
 
-    return { addedBarcodes, addedSkus, totalPages };
+  /**
+   * After the built-in dictionary is (re)seeded, put back every uploaded label that is newer than it,
+   * so the user never has to upload the same file again.
+   */
+  async reapplyLabelImports(builtinGeneratedAt) {
+    if (!this.db) return;
+    try {
+      const all = await this.db.labelImports.toArray();
+      const builtinTime = builtinGeneratedAt ? Date.parse(builtinGeneratedAt) : 0;
+      const dict = window.KHIAM_BUILTIN_BARCODE_DICT || {};
+      const known = dict.skuToData || {};
+      const toApply = all.filter(e => !known[e.sku] || Date.parse(e.importedAt) > builtinTime);
+      if (toApply.length === 0) return;
+      await this.loadAllFromDexie();
+      await this.applyLabelEntries(toApply);
+      console.log(`[Catalog] Re-applied ${toApply.length} uploaded labels over the built-in dictionary.`);
+    } catch (err) {
+      console.warn('[Catalog] Could not re-apply uploaded labels:', err);
+    }
+  }
+
+  async getLastPdfImport() {
+    if (!this.db) return null;
+    try {
+      const row = await this.db.meta.get('lastPdfImport');
+      return row && typeof row.value === 'object' ? row.value : null;
+    } catch (e) {
+      return null;
+    }
   }
 
   // ----------------------------------------------------

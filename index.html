@@ -149,6 +149,13 @@
           <span>كشف تسليم المندوب</span>
         </button>
 
+        <!-- Update Products from a Labels PDF (saved permanently) -->
+        <label id="headerLabelsPdfBtn" class="cursor-pointer flex items-center gap-1.5 bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded-lg text-xs font-black shadow-md transition" title="ارفع ملف ملصقات الباركود PDF لتحديث المنتجات تلقائياً — يُحفظ دائماً ولا يحتاج إعادة رفع">
+          <span>📄</span>
+          <span id="headerLabelsPdfBtnText">تحديث المنتجات من ملف</span>
+          <input type="file" id="headerLabelsPdfInput" accept=".pdf,application/pdf" class="hidden">
+        </label>
+
         <!-- Catalog & Barcodes Settings Button -->
         <button id="openCatalogModalBtn" class="flex items-center gap-1.5 bg-purple-950/70 hover:bg-purple-900 border border-purple-600/70 px-3 py-1.5 rounded-lg text-xs font-semibold text-purple-200 transition" title="إعدادات القاموس والكتالوج وإضافة باركودات جديدة">
           <span>📚 إعدادات الكتالوج</span>
@@ -227,7 +234,7 @@
       <div class="flex items-center gap-2 bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 px-4 py-2.5 rounded-2xl text-xs font-bold shadow-inner">
         <span class="text-base">✅</span>
         <div class="leading-tight">
-          <span class="block text-white font-extrabold">قاموس باركودات المنتجات (570 SKU - ملصقات جديدة) وصور شوبيفاي محفوظة ومفعلة تلقائياً</span>
+          <span class="block text-white font-extrabold">قاموس باركودات المنتجات (<span id="dictSkuCount">687</span> SKU) وصور شوبيفاي محفوظة ومفعلة تلقائياً</span>
           <span class="text-[11px] text-emerald-400/90 font-normal">IndexedDB نشط | مسح الباركود الرقمي يترجم لـ SKU في 0ms</span>
         </div>
       </div>
@@ -714,14 +721,16 @@
         <!-- Future PDF Barcode Uploader (PDF.js) -->
         <div class="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-2">
           <div class="flex items-center justify-between">
-            <span class="font-bold text-xs text-slate-200">📄 إضافة ملف PDF باركودات جديد (مستقبلاً):</span>
+            <span class="font-bold text-xs text-slate-200">📄 تحديث المنتجات من ملف ملصقات PDF:</span>
             <span class="text-[10px] text-slate-400">دمج تلقائي بدون مسح القديم</span>
           </div>
           <p class="text-[11px] text-slate-400 leading-relaxed">
-            عند طباعة ملف باركودات حراري لمنتجات جديدة، ارفعه هنا لاستخراج الأكواد وأرقام الـ 9 أرقام وإضافتها للقاموس الدائم تلقائياً.
+            ارفع أي ملف ملصقات باركود حراري (مثل direct_thermal...pdf): تُضاف المنتجات الجديدة ويُحدَّث باركود المنتجات المتغيرة.
+            التحديث يُحفظ دائماً على هذا الجهاز، فلا تحتاج لرفع نفس الملف مرة أخرى.
           </p>
+          <p id="lastPdfImportInfo" class="text-[11px] text-emerald-400 font-semibold hidden"></p>
           <label class="cursor-pointer bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-2.5 px-4 rounded-xl border border-slate-700 transition flex items-center justify-center gap-2">
-            <span>➕ اختيار ملف باركودات PDF جديد</span>
+            <span>➕ اختيار ملف ملصقات PDF</span>
             <input type="file" id="newBarcodePdfInput" accept=".pdf" class="hidden">
           </label>
         </div>
@@ -979,9 +988,9 @@
   </div>
 
   <!-- Scripts: Built-in Dictionary first, then Audio, Catalog, and Main App Engine -->
-  <script src="builtin_barcode_map.js?v=4.0"></script>
+  <script src="builtin_barcode_map.js?v=4.1"></script>
   <script src="audio-voice.js?v=4.0"></script>
-  <script src="catalog.js?v=4.0"></script>
-  <script src="app.js?v=4.1"></script>
+  <script src="catalog.js?v=4.2"></script>
+  <script src="app.js?v=4.2"></script>
 </body>
 </html>
